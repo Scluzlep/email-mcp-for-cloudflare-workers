@@ -69,6 +69,7 @@ export class NativeImapSession {
 
 		if (!this.account.imap.secure) await this.startTls();
 		await this.authenticate();
+		await this.sendClientIdIfNeeded();
 	}
 
 	async listFolders() {
@@ -402,6 +403,17 @@ export class NativeImapSession {
 		await this.command(`AUTHENTICATE XOAUTH2 ${btoa(payload)}`);
 	}
 
+	private async sendClientIdIfNeeded(): Promise<void> {
+		if (!isNetEaseImapHost(this.account.imap.host)) return;
+		try {
+			await this.command(
+				'ID ("name" "email-mcp-server" "version" "1.0.0" "vendor" "email-mcp-worker")',
+			);
+		} catch {
+			// Ignore if the server does not support RFC 2971 IMAP ID.
+		}
+	}
+
 	private async startTls(): Promise<void> {
 		await this.command("STARTTLS");
 		this.reader?.releaseLock();
@@ -472,6 +484,10 @@ export class NativeImapSession {
 		joined.set(value, this.buffered.length);
 		this.buffered = joined;
 	}
+}
+
+function isNetEaseImapHost(host: string): boolean {
+	return /(?:^|\.)(?:163\.com|126\.com|yeah\.net|188\.com)$/i.test(host.trim());
 }
 
 function findDraftsFolder(folders: ListedFolder[]): ListedFolder | undefined {
