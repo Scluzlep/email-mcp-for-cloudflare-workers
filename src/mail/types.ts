@@ -1,5 +1,7 @@
 export interface MailEnv extends Cloudflare.Env {}
 
+export type MessageUid = number | string;
+
 export interface ServerConfig {
 	host: string;
 	port: number;
@@ -25,6 +27,8 @@ export interface MailAccount {
 	aliases?: string[];
 	/** Defaults to email for accounts saved before sender settings were available. */
 	defaultFrom?: string;
+	/** Mail transport protocol; defaults to "imap" for legacy and standard IMAP/SMTP accounts. */
+	transport?: "imap" | "graph";
 	imap: ServerConfig;
 	smtp?: ServerConfig;
 	auth: AccountAuth;

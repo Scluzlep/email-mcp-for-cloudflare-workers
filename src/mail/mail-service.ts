@@ -2,10 +2,11 @@ import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import { Buffer } from "node:buffer";
 import { safeErrorCategory } from "../observability";
 import type { AccountStore } from "./account-store";
-import type { MailAccount } from "./types";
+import { GraphMailClient } from "./graph-mail";
 import { NativeImapSession } from "./native-imap";
 import { buildDraftMessage, NativeSmtpSession, type DraftInput } from "./native-smtp";
 import { configuredSender, isAccountAddress } from "./sender";
+import type { MailAccount, MessageUid } from "./types";
 
 interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
 	accountId?: string;
@@ -14,7 +15,7 @@ interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
 	subject?: string;
 	replyToMessage?: {
 		folder: string;
-		uid: number;
+		uid: MessageUid;
 		replyAll?: boolean;
 		quoteOriginal?: boolean;
 	};
@@ -65,6 +66,9 @@ export class MailService {
 	}
 
 	async testAccount(account: MailAccount) {
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).testConnection();
+		}
 		const session = new NativeImapSession(account);
 		let capabilities: string[];
 		try {
@@ -86,6 +90,9 @@ export class MailService {
 
 	async listFolders(accountId?: string) {
 		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).listFolders();
+		}
 		const session = new NativeImapSession(account);
 		try {
 			await session.connect();
@@ -96,7 +103,14 @@ export class MailService {
 	}
 
 	async mailboxStatus(accountId: string | undefined, folder: string) {
-		return this.withImap(accountId, async (session, account) => ({
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return {
+				accountId: account.id,
+				...(await new GraphMailClient(account).mailboxStatus(folder)),
+			};
+		}
+		return this.withImapAccount(account, async (session) => ({
 			accountId: account.id,
 			...(await session.mailboxStatus(folder)),
 		}));
@@ -107,9 +121,12 @@ export class MailService {
 		const results = await mapConcurrent(accounts, 3, async (account) => {
 			try {
 				const authorized = await this.authorizedAccount(account.id);
-				const status = await this.withImapAccount(authorized, async (session) =>
-					session.mailboxStatus(input.folder),
-				);
+				const status =
+					authorized.transport === "graph"
+						? await new GraphMailClient(authorized).mailboxStatus(input.folder)
+						: await this.withImapAccount(authorized, async (session) =>
+								session.mailboxStatus(input.folder),
+							);
 				return {
 					accountId: authorized.id,
 					accountName: authorized.name,
@@ -142,32 +159,34 @@ export class MailService {
 			accountId?: string;
 		} & SearchFilters,
 	) {
-		return this.withImap(input.accountId, async (session, account) => {
-			const cursorKey = searchCursorKey(input, account.id);
-			const offset = decodeSearchCursor(input.cursor, cursorKey);
-			const result = await session.search({ ...input, offset });
-			const messages = result.messages;
-			const empty = messages.length === 0;
-			const nextOffset = offset + messages.length;
-			return {
-				status: "ok" as const,
-				outcome: empty ? ("no_matches" as const) : ("matches_found" as const),
-				accountId: account.id,
-				folder: input.folder,
-				count: messages.length,
-				total: result.total,
-				empty,
-				cursor: input.cursor,
-				nextCursor:
-					nextOffset < result.total
-						? encodeSearchCursor(nextOffset, cursorKey)
-						: undefined,
-				message: empty
-					? "Search completed successfully. No messages matched the search criteria; this is not an IMAP or folder error."
-					: `Search completed successfully with ${messages.length} matching message${messages.length === 1 ? "" : "s"}.`,
-				messages,
-			};
-		});
+		const account = await this.authorizedAccount(input.accountId);
+		const cursorKey = searchCursorKey(input, account.id);
+		const offset = decodeSearchCursor(input.cursor, cursorKey);
+		const result =
+			account.transport === "graph"
+				? await new GraphMailClient(account).search({ ...input, offset })
+				: await this.withImapAccount(account, async (session) =>
+						session.search({ ...input, offset }),
+					);
+		const messages = result.messages;
+		const empty = messages.length === 0;
+		const nextOffset = offset + messages.length;
+		return {
+			status: "ok" as const,
+			outcome: empty ? ("no_matches" as const) : ("matches_found" as const),
+			accountId: account.id,
+			folder: input.folder,
+			count: messages.length,
+			total: result.total,
+			empty,
+			cursor: input.cursor,
+			nextCursor:
+				nextOffset < result.total ? encodeSearchCursor(nextOffset, cursorKey) : undefined,
+			message: empty
+				? "Search completed successfully. No messages matched the search criteria; this is not an IMAP or folder error."
+				: `Search completed successfully with ${messages.length} matching message${messages.length === 1 ? "" : "s"}.`,
+			messages,
+		};
 	}
 
 	async searchAll(input: Omit<SearchFilters, "cursor"> & { accountIds?: string[] }) {
@@ -176,9 +195,12 @@ export class MailService {
 			try {
 				const authorized = await this.authorizedAccount(account.id);
 				const cursorKey = searchCursorKey(input, authorized.id);
-				const result = await this.withImapAccount(authorized, async (session) =>
-					session.search({ ...input, offset: 0 }),
-				);
+				const result =
+					authorized.transport === "graph"
+						? await new GraphMailClient(authorized).search({ ...input, offset: 0 })
+						: await this.withImapAccount(authorized, async (session) =>
+								session.search({ ...input, offset: 0 }),
+							);
 				const messages = result.messages.map((message) => ({
 					...message,
 					accountName: authorized.name,
@@ -252,21 +274,33 @@ export class MailService {
 		});
 	}
 
-	async getThread(accountId: string | undefined, folder: string, uid: number, limit: number) {
-		return this.withImap(accountId, async (session, account) => ({
+	async getThread(accountId: string | undefined, folder: string, uid: MessageUid, limit: number) {
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return {
+				accountId: account.id,
+				...(await new GraphMailClient(account).getThread(folder, uid, limit)),
+			};
+		}
+		return this.withImapAccount(account, async (session) => ({
 			accountId: account.id,
-			...(await session.getThread(folder, uid, limit)),
+			...(await session.getThread(folder, imapUid(uid), limit)),
 		}));
 	}
 
-	async getMessage(accountId: string | undefined, folder: string, uid: number) {
-		return this.withImap(accountId, async (session, account) => {
-			const message = await session.getMessage(folder, uid);
+	async getMessage(accountId: string | undefined, folder: string, uid: MessageUid) {
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).getMessage(uid);
+		}
+		const numericUid = imapUid(uid);
+		return this.withImapAccount(account, async (session) => {
+			const message = await session.getMessage(folder, numericUid);
 			const parsed = await simpleParser(Buffer.from(message.source));
 			const references = normalizeReferences(parsed.references);
 			return {
 				accountId: account.id,
-				uid,
+				uid: numericUid,
 				messageId: parsed.messageId,
 				inReplyTo: parsed.inReplyTo,
 				references,
@@ -292,21 +326,26 @@ export class MailService {
 	async getAttachment(
 		accountId: string | undefined,
 		folder: string,
-		uid: number,
+		uid: MessageUid,
 		attachmentIndex: number,
 	) {
-		return this.withImap(accountId, async (session, account) => {
-			const message = await session.getMessage(folder, uid);
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).getAttachment(folder, uid, attachmentIndex);
+		}
+		const numericUid = imapUid(uid);
+		return this.withImapAccount(account, async (session) => {
+			const message = await session.getMessage(folder, numericUid);
 			const parsed = await simpleParser(Buffer.from(message.source));
 			const attachment = parsed.attachments[attachmentIndex];
 			if (!attachment)
 				throw new Error(
-					`Attachment index ${attachmentIndex} was not found on message UID ${uid}`,
+					`Attachment index ${attachmentIndex} was not found on message UID ${numericUid}`,
 				);
 			return {
 				accountId: account.id,
 				folder,
-				uid,
+				uid: numericUid,
 				attachmentIndex,
 				filename: attachment.filename,
 				contentType: attachment.contentType,
@@ -320,11 +359,16 @@ export class MailService {
 	async mark(
 		accountId: string | undefined,
 		folder: string,
-		uid: number | number[],
+		uid: MessageUid | MessageUid[],
 		states: { seen?: boolean; flagged?: boolean },
 	) {
-		return this.withImap(accountId, async (session) => {
-			await session.mark(folder, uid, states);
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			await new GraphMailClient(account).mark(uid, states);
+			return { uid, ...states };
+		}
+		return this.withImapAccount(account, async (session) => {
+			await session.mark(folder, imapUids(uid), states);
 			return { uid, ...states };
 		});
 	}
@@ -332,32 +376,52 @@ export class MailService {
 	async move(
 		accountId: string | undefined,
 		folder: string,
-		uid: number | number[],
+		uid: MessageUid | MessageUid[],
 		targetFolder: string,
 	) {
-		return this.withImap(accountId, async (session) => {
-			await session.move(folder, uid, targetFolder);
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			await new GraphMailClient(account).move(uid, targetFolder);
+			return { uid, from: folder, to: targetFolder };
+		}
+		return this.withImapAccount(account, async (session) => {
+			await session.move(folder, imapUids(uid), targetFolder);
 			return { uid, from: folder, to: targetFolder };
 		});
 	}
 
-	async delete(accountId: string | undefined, folder: string, uid: number | number[]) {
-		return this.withImap(accountId, async (session) => {
-			await session.delete(folder, uid);
+	async delete(accountId: string | undefined, folder: string, uid: MessageUid | MessageUid[]) {
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			await new GraphMailClient(account).delete(uid);
+			return { uid, deleted: true };
+		}
+		return this.withImapAccount(account, async (session) => {
+			await session.delete(folder, imapUids(uid));
 			return { uid, deleted: true };
 		});
 	}
 
-	async trash(accountId: string | undefined, folder: string, uid: number | number[]) {
-		return this.withImap(accountId, async (session) => {
-			const destination = await session.trash(folder, uid);
+	async trash(accountId: string | undefined, folder: string, uid: MessageUid | MessageUid[]) {
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			const destination = await new GraphMailClient(account).trash(folder, uid);
+			return { uid, from: folder, to: destination.folder, trashed: true };
+		}
+		return this.withImapAccount(account, async (session) => {
+			const destination = await session.trash(folder, imapUids(uid));
 			return { uid, from: folder, to: destination.folder, trashed: true };
 		});
 	}
 
-	async archive(accountId: string | undefined, folder: string, uid: number | number[]) {
-		return this.withImap(accountId, async (session) => {
-			const destination = await session.archive(folder, uid);
+	async archive(accountId: string | undefined, folder: string, uid: MessageUid | MessageUid[]) {
+		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			const destination = await new GraphMailClient(account).archive(folder, uid);
+			return { uid, from: folder, to: destination.folder, archived: true };
+		}
+		return this.withImapAccount(account, async (session) => {
+			const destination = await session.archive(folder, imapUids(uid));
 			return { uid, from: folder, to: destination.folder, archived: true };
 		});
 	}
@@ -365,12 +429,15 @@ export class MailService {
 	async createDraft(input: CreateDraftInput) {
 		const account = await this.authorizedAccount(input.accountId);
 		const from = configuredSender(account, input.from);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).createDraft(input, from);
+		}
 		let draftInput: DraftInput;
 		if (input.replyToMessage) {
 			const parsed = await this.parsedMessage(
 				input.accountId,
 				input.replyToMessage.folder,
-				input.replyToMessage.uid,
+				imapUid(input.replyToMessage.uid),
 			);
 			const primary = input.to
 				? list(input.to)
@@ -411,7 +478,7 @@ export class MailService {
 			draftInput = { ...input, to: input.to, subject: input.subject };
 		}
 		const draft = buildDraftMessage(from, draftInput);
-		const location = await this.withImap(input.accountId, (session) =>
+		const location = await this.withImapAccount(account, (session) =>
 			session.createDraft(draft.source, draft.messageId),
 		);
 		return { accountId: account.id, ...location, messageId: draft.messageId, from };
@@ -421,7 +488,7 @@ export class MailService {
 		accountId?: string;
 		from?: string;
 		folder: string;
-		uid: number;
+		uid: MessageUid;
 		to: string | string[];
 		cc?: string | string[];
 		bcc?: string | string[];
@@ -431,7 +498,12 @@ export class MailService {
 		html?: string;
 		includeAttachments?: boolean;
 	}) {
-		const parsed = await this.parsedMessage(input.accountId, input.folder, input.uid);
+		const account = await this.authorizedAccount(input.accountId);
+		if (account.transport === "graph") {
+			const from = configuredSender(account, input.from);
+			return new GraphMailClient(account).createForwardDraft(input, from);
+		}
+		const parsed = await this.parsedMessage(input.accountId, input.folder, imapUid(input.uid));
 		const forwarded = forwardedOriginal(parsed);
 		const includeBothFormats = input.text === undefined && input.html === undefined;
 		return this.createDraft({
@@ -458,7 +530,7 @@ export class MailService {
 		accountId?: string;
 		from?: string;
 		folder: string;
-		uid: number;
+		uid: MessageUid;
 		to?: string | string[];
 		cc?: string | string[];
 		bcc?: string | string[];
@@ -469,10 +541,14 @@ export class MailService {
 		attachments?: DraftInput["attachments"];
 	}) {
 		const account = await this.authorizedAccount(input.accountId);
-		return this.withImap(input.accountId, async (session) => {
-			const existing = await session.getMessage(input.folder, input.uid);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).editDraft(input);
+		}
+		const numericUid = imapUid(input.uid);
+		return this.withImapAccount(account, async (session) => {
+			const existing = await session.getMessage(input.folder, numericUid);
 			if (!existing.flags.some((flag) => flag.toLowerCase() === "\\draft"))
-				throw new Error(`Message UID ${input.uid} is not marked as an IMAP draft`);
+				throw new Error(`Message UID ${numericUid} is not marked as an IMAP draft`);
 			const parsed = await simpleParser(Buffer.from(existing.source));
 			const existingFrom = parsed.from?.value;
 			if (
@@ -497,13 +573,13 @@ export class MailService {
 			});
 			const location = await session.replaceDraft(
 				input.folder,
-				input.uid,
+				numericUid,
 				draft.source,
 				draft.messageId,
 			);
 			return {
 				accountId: account.id,
-				replaced: { folder: input.folder, uid: input.uid },
+				replaced: { folder: input.folder, uid: numericUid },
 				...location,
 				messageId: draft.messageId,
 				from,
@@ -511,19 +587,25 @@ export class MailService {
 		});
 	}
 
-	async sendDraft(accountId: string | undefined, folder: string, uid: number) {
+	async sendDraft(accountId: string | undefined, folder: string, uid: MessageUid) {
 		const account = await this.authorizedAccount(accountId);
+		if (account.transport === "graph") {
+			return new GraphMailClient(account).sendDraft(folder, uid);
+		}
+		const numericUid = imapUid(uid);
 		if (!account.smtp)
 			throw new Error(
 				`SMTP is not configured for account ${account.name}; sending email is unavailable`,
 			);
-		const draft = await this.withImap(accountId, (session) => session.getMessage(folder, uid));
+		const draft = await this.withImapAccount(account, (session) =>
+			session.getMessage(folder, numericUid),
+		);
 		const result = await new NativeSmtpSession(account).sendRaw(draft.source);
 		let sentSaved = true;
 		let sentLocation: { folder: string; uid: number } | undefined;
 		let sentError: string | undefined;
 		try {
-			sentLocation = await this.withImap(accountId, (session) =>
+			sentLocation = await this.withImapAccount(account, (session) =>
 				session.saveSent(draft.source, result.messageId),
 			);
 		} catch (error) {
@@ -534,13 +616,13 @@ export class MailService {
 				status: "error",
 				accountId: account.id,
 				folder,
-				uid,
+				uid: numericUid,
 				error: safeErrorCategory(error),
 			});
 		}
 		let draftDeleted = true;
 		try {
-			await this.withImap(accountId, (session) => session.delete(folder, uid));
+			await this.withImapAccount(account, (session) => session.delete(folder, numericUid));
 		} catch (error) {
 			draftDeleted = false;
 			console.error({
@@ -548,7 +630,7 @@ export class MailService {
 				status: "error",
 				accountId: account.id,
 				folder,
-				uid,
+				uid: numericUid,
 				error: safeErrorCategory(error),
 			});
 		}
@@ -556,21 +638,13 @@ export class MailService {
 			...result,
 			accountId: account.id,
 			folder,
-			uid,
+			uid: numericUid,
 			sentSaved,
 			sentFolder: sentLocation?.folder,
 			sentUid: sentLocation?.uid,
 			sentError,
 			draftDeleted,
 		};
-	}
-
-	private async withImap<T>(
-		accountId: string | undefined,
-		operation: (session: NativeImapSession, account: MailAccount) => Promise<T>,
-	) {
-		const account = await this.authorizedAccount(accountId);
-		return this.withImapAccount(account, operation);
 	}
 
 	private async withImapAccount<T>(
@@ -599,7 +673,8 @@ export class MailService {
 	}
 
 	private async parsedMessage(accountId: string | undefined, folder: string, uid: number) {
-		const message = await this.withImap(accountId, (session) =>
+		const account = await this.authorizedAccount(accountId);
+		const message = await this.withImapAccount(account, (session) =>
 			session.getMessage(folder, uid),
 		);
 		return simpleParser(Buffer.from(message.source));
@@ -611,11 +686,15 @@ export class MailService {
 			return account;
 		if (account.auth.expiresAt && account.auth.expiresAt > Date.now() + 60_000) return account;
 		const endpoint = `https://login.microsoftonline.com/${account.auth.tenant ?? "consumers"}/oauth2/v2.0/token`;
+		const scope =
+			account.transport === "graph"
+				? "offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read"
+				: "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
 		const body = new URLSearchParams({
 			client_id: account.auth.clientId,
 			grant_type: "refresh_token",
 			refresh_token: account.auth.refreshToken,
-			scope: "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+			scope,
 		});
 		if (this.outlookOAuth?.clientSecret && this.outlookOAuth.clientId === account.auth.clientId)
 			body.set("client_secret", this.outlookOAuth.clientSecret);
@@ -636,6 +715,17 @@ export class MailService {
 		await this.store.update(account);
 		return account;
 	}
+}
+
+function imapUid(uid: MessageUid): number {
+	const value = typeof uid === "number" ? uid : Number(uid);
+	if (!Number.isInteger(value) || value <= 0)
+		throw new Error(`IMAP account requires a positive integer UID, got: ${String(uid)}`);
+	return value;
+}
+
+function imapUids(uid: MessageUid | MessageUid[]): number | number[] {
+	return Array.isArray(uid) ? uid.map(imapUid) : imapUid(uid);
 }
 
 function searchCursorKey(
@@ -740,14 +830,22 @@ function errorMessage(error: unknown): string {
 }
 
 function compareSearchMessages(
-	left: { uid: number; date?: string },
-	right: { uid: number; date?: string },
+	left: { uid: MessageUid; date?: string },
+	right: { uid: MessageUid; date?: string },
 	sortOrder: "newest" | "oldest",
 ): number {
 	const parsedLeft = left.date ? new Date(left.date).valueOf() : Number.NaN;
 	const parsedRight = right.date ? new Date(right.date).valueOf() : Number.NaN;
-	const leftTime = Number.isFinite(parsedLeft) ? parsedLeft : left.uid;
-	const rightTime = Number.isFinite(parsedRight) ? parsedRight : right.uid;
+	const leftTime = Number.isFinite(parsedLeft)
+		? parsedLeft
+		: typeof left.uid === "number"
+			? left.uid
+			: 0;
+	const rightTime = Number.isFinite(parsedRight)
+		? parsedRight
+		: typeof right.uid === "number"
+			? right.uid
+			: 0;
 	return sortOrder === "newest" ? rightTime - leftTime : leftTime - rightTime;
 }
 
@@ -855,6 +953,6 @@ function escapeHtml(value: string): string {
 	return value.replace(
 		/[&<>"']/g,
 		(character) =>
-			({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!,
+			({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character]!,
 	);
 }
