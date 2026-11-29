@@ -13,7 +13,7 @@ import {
 
 const app = new Hono<{ Bindings: MailEnv }>();
 const OUTLOOK_SCOPES =
-	"openid profile email offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+	"openid profile email offline_access https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read";
 const microsoftJwks = createRemoteJWKSet(
 	new URL("https://login.microsoftonline.com/common/discovery/v2.0/keys"),
 );
@@ -141,7 +141,10 @@ app.post("/accounts/pending/edit-test", async (c) => {
 	try {
 		const form = await c.req.formData();
 		pending = await pendingAccountChange(c.env, form);
-		pending.account = accountInput(form, pending.account.auth);
+		pending.account = {
+			...accountInput(form, pending.account.auth),
+			...(pending.account.transport ? { transport: pending.account.transport } : {}),
+		};
 	} catch (error) {
 		return pendingAccountError(c, error);
 	}
@@ -196,7 +199,11 @@ app.post("/accounts/:id/update", async (c) => {
 	try {
 		const form = await c.req.formData();
 		const existing = await store.get(c.req.param("id"));
-		account = { id: existing.id, ...accountInput(form, existing.auth) };
+		account = {
+			id: existing.id,
+			...(existing.transport ? { transport: existing.transport } : {}),
+			...accountInput(form, existing.auth),
+		};
 		if (
 			account.email === existing.email &&
 			JSON.stringify(account.imap) === JSON.stringify(existing.imap) &&
@@ -387,8 +394,9 @@ app.get("/oauth/outlook/callback", async (c) => {
 		await accountStore(c.env).add({
 			name: oauthState.displayName,
 			email: identity.email,
-			imap: { host: "outlook.office365.com", port: 993, secure: true },
-			smtp: { host: "smtp.office365.com", port: 587, secure: false },
+			transport: "graph",
+			imap: { host: "graph.microsoft.com", port: 443, secure: true },
+			smtp: { host: "graph.microsoft.com", port: 443, secure: true },
 			auth: {
 				type: "oauth2",
 				accessToken: token.access_token,
@@ -539,7 +547,7 @@ function managementPage(
 							: status === "connection_ok"
 								? {
 										title: "Connection test successful",
-										message: "IMAP and SMTP authentication both passed.",
+										message: "Mail connection and authentication passed.",
 									}
 								: undefined;
 	const notice =
@@ -550,7 +558,7 @@ function managementPage(
 				: status === "updated_untested"
 					? '<div class="notice success" role="status">Account changes saved without a successful connection test.</div>'
 					: status === "outlook_connected"
-						? '<div class="notice success" role="status">Outlook account connected.</div>'
+						? '<div class="notice success" role="status">Outlook account connected via Microsoft Graph API.</div>'
 						: status === "updated"
 							? '<div class="notice success" role="status">Account settings updated.</div>'
 							: status === "removed"
@@ -577,11 +585,12 @@ function managementPage(
 						<details class="account-details">
 							<summary>Connection settings</summary>
 							<dl class="account-settings">
+								<div><dt>Transport</dt><dd>${account.transport === "graph" ? "Microsoft Graph API" : "IMAP / SMTP"}</dd></div>
 								<div><dt>IMAP</dt><dd>${escapeHtml(account.imap.host)}:${account.imap.port}</dd></div>
 								<div><dt>IMAP security</dt><dd>${account.imap.secure ? "Implicit TLS" : "STARTTLS"}</dd></div>
 								<div><dt>SMTP</dt><dd>${account.smtp ? `${escapeHtml(account.smtp.host)}:${account.smtp.port}` : "Not configured"}</dd></div>
 								${account.smtp ? `<div><dt>SMTP security</dt><dd>${account.smtp.secure ? "Implicit TLS" : "STARTTLS"}</dd></div>` : ""}
-								<div><dt>Can send</dt><dd>${account.smtp ? "Yes" : "No"}</dd></div>
+								<div><dt>Can send</dt><dd>${account.transport === "graph" || account.smtp ? "Yes" : "No"}</dd></div>
 								<div><dt>Authentication</dt><dd>${account.auth.type === "oauth2" ? "OAuth 2.0" : "Password"}</dd></div>
 								<div><dt>Default From</dt><dd>${escapeHtml(account.defaultFrom ?? account.email)}</dd></div>
 								<div><dt>Aliases</dt><dd>${escapeHtml(account.aliases?.join(", ") || "None configured")}</dd></div>
@@ -825,7 +834,7 @@ function accountEditor(
 			const presets = {
 				gmail: { imapHost: "imap.gmail.com", imapPort: "993", smtpHost: "smtp.gmail.com", smtpPort: "465", smtpSecure: true, smtpEnabled: true, auth: "password" },
 				icloud: { imapHost: "imap.mail.me.com", imapPort: "993", smtpHost: "smtp.mail.me.com", smtpPort: "587", smtpSecure: false, smtpEnabled: true, auth: "password" },
-				outlook: { imapHost: "outlook.office365.com", imapPort: "993", smtpHost: "smtp.office365.com", smtpPort: "587", smtpSecure: false, smtpEnabled: true, auth: "oauth2" }
+				outlook: { imapHost: "graph.microsoft.com", imapPort: "443", smtpHost: "graph.microsoft.com", smtpPort: "443", smtpSecure: true, smtpEnabled: true, auth: "oauth2" }
 			};
 			const byId = (id) => document.getElementById(id);
 			function updateAuth() {
@@ -847,7 +856,7 @@ function accountEditor(
 				submit.disabled = outlook && !outlookOAuthConfigured;
 				byId("account-help").textContent = outlook
 					? outlookOAuthConfigured
-						? "Sign in with Microsoft to authorize IMAP and SMTP access. Tokens are stored encrypted and are not shown in the browser."
+						? "Sign in with Microsoft to authorize Microsoft Graph API mail access. Tokens are stored encrypted and are not shown in the browser."
 						: "Set OUTLOOK_CLIENT_ID and OUTLOOK_CLIENT_SECRET to enable Microsoft sign-in."
 					: "Use an app-specific password for Gmail or iCloud. Passwords and tokens are never displayed after saving.";
 				const preset = presets[provider];

@@ -77,10 +77,9 @@ const draftFromSchema = z
 		"Optional From address: use the account email or an alias returned by email_list_accounts. New drafts and replies default to defaultFrom; draft updates preserve the existing From when omitted. Configure aliases or change the default with email_update_account_sender first. This is distinct from replyTo.",
 	);
 
-const uidSchema = z.union([
-	z.number().int().positive(),
-	z.array(z.number().int().positive()).min(1).max(100),
-]);
+const messageUidSchema = z.union([z.number().int().positive(), z.string().min(1)]);
+
+const uidSchema = z.union([messageUidSchema, z.array(messageUidSchema).min(1).max(100)]);
 
 const serverConfigOutput = z.object({
 	host: z.string(),
@@ -97,7 +96,7 @@ const capabilitiesOutput = z.object({
 const messageSummaryOutput = z.object({
 	accountId: z.string(),
 	folder: z.string(),
-	uid: z.number().int(),
+	uid: messageUidSchema,
 	messageId: z.string().optional(),
 	inReplyTo: z.string().optional(),
 	references: z.array(z.string()),
@@ -144,7 +143,7 @@ const draftLocationOutput = {
 	from: z.string().describe("From address saved in this draft and used when sending it."),
 	accountId: z.string(),
 	folder: z.string(),
-	uid: z.number().int(),
+	uid: messageUidSchema,
 	messageId: z.string(),
 };
 
@@ -327,7 +326,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 				observeTool("email_list_accounts", async () => {
 					const accounts = await store.list();
 					const result = accounts.map(
-						({ id, name, email, aliases, defaultFrom, imap, smtp, auth }) => ({
+						({ id, name, email, aliases, defaultFrom, transport, imap, smtp, auth }) => ({
 							id,
 							name,
 							email,
@@ -336,8 +335,8 @@ export class MyMCP extends McpAgent<MailEnv> {
 							smtp,
 							capabilities: {
 								imap: true,
-								smtp: Boolean(smtp),
-								canSend: Boolean(smtp),
+								smtp: transport === "graph" || Boolean(smtp),
+								canSend: transport === "graph" || Boolean(smtp),
 							},
 							authType: auth.type,
 						}),
@@ -395,7 +394,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			"email_test_connection",
 			{
 				description:
-					"Test, check, or verify a configured account connection by authenticating to IMAP and, when SMTP is configured, SMTP. Returns connection capabilities and send availability. Use for troubleshooting account setup; do not use to list folders or search messages.",
+					"Test, check, or verify a configured account connection by authenticating to IMAP/Graph and, when SMTP is configured, SMTP. Returns connection capabilities and send availability. Use for troubleshooting account setup; do not use to list folders or search messages.",
 				inputSchema: accountSelector,
 				outputSchema: {
 					connected: z.boolean(),
@@ -417,7 +416,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			"email_list_folders",
 			{
 				description:
-					"List, show, or lookup exact IMAP folder paths and special-use flags for one configured account. Returns folder path, display name, and flags. Use before status, search, move, trash, or delete when the exact folder is not known; does not return message summaries or message contents.",
+					"List, show, or lookup exact folder paths and special-use flags for one configured account. Returns folder path, display name, and flags. Use before status, search, move, trash, or delete when the exact folder is not known; does not return message summaries or message contents.",
 				inputSchema: accountSelector,
 				outputSchema: {
 					folders: z.array(
@@ -448,7 +447,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 				},
 				outputSchema: {
@@ -480,7 +479,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 				},
 				outputSchema: {
@@ -514,14 +513,14 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_search_messages"],
 			{
 				description:
-					"Find, search, lookup, locate, or show message summaries in one account and one folder using sender, recipient, subject, keywords, dates, size, flags, Message-ID, or free text filters. Returns message summaries with accountId, folder, IMAP UID, headers, dates, flags, counts, and nextCursor. Use before get, move, archive, trash, permanently delete, or flag updates when you do not already know the IMAP UID. Do not use to retrieve full message contents.",
+					"Find, search, lookup, locate, or show message summaries in one account and one folder using sender, recipient, subject, keywords, dates, size, flags, Message-ID, or free text filters. Returns message summaries with accountId, folder, message UID, headers, dates, flags, counts, and nextCursor. Use before get, move, archive, trash, permanently delete, or flag updates when you do not already know the message UID. Do not use to retrieve full message contents.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					from: z
 						.string()
@@ -557,7 +556,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.string()
 						.optional()
 						.describe(
-							"Find messages by exact or partial Message-ID header; this is not an IMAP UID.",
+							"Find messages by exact or partial Message-ID header; this is not a message UID.",
 						),
 					since: z
 						.string()
@@ -661,14 +660,14 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_search_all_accounts"],
 			{
 				description:
-					"Find, search, lookup, locate, or show message summaries across all configured accounts or selected accountIds in one folder using sender, recipient, subject, keywords, dates, size, flags, Message-ID, or free text filters. Returns a flat message summary list with account identity plus per-account totals, nextCursor values, and errors. Use before get, move, archive, trash, permanently delete, or flag updates when you do not already know the accountId, folder, and IMAP UID. Do not use to retrieve full message contents.",
+					"Find, search, lookup, locate, or show message summaries across all configured accounts or selected accountIds in one folder using sender, recipient, subject, keywords, dates, size, flags, Message-ID, or free text filters. Returns a flat message summary list with account identity plus per-account totals, nextCursor values, and errors. Use before get, move, archive, trash, permanently delete, or flag updates when you do not already know the accountId, folder, and message UID. Do not use to retrieve full message contents.",
 				inputSchema: {
 					...accountIdsSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					from: z
 						.string()
@@ -704,7 +703,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.string()
 						.optional()
 						.describe(
-							"Find messages by exact or partial Message-ID header; this is not an IMAP UID.",
+							"Find messages by exact or partial Message-ID header; this is not a message UID.",
 						),
 					since: z
 						.string()
@@ -794,7 +793,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_list_all_inbox_messages"],
 			{
 				description:
-					"List, show, lookup, or check message summaries from INBOX across all configured email accounts or selected accountIds. Returns the newest inbox message summaries by default with accountId, accountName, accountEmail, folder, IMAP UID, headers, dates, flags, per-account totals, nextCursor values, and per-account errors. Read-only. Use this for a quick all-inboxes view; use email_search_all_accounts when you need filters or a folder other than INBOX.",
+					"List, show, lookup, or check message summaries from INBOX across all configured email accounts or selected accountIds. Returns the newest inbox message summaries by default with accountId, accountName, accountEmail, folder, message UID, headers, dates, flags, per-account totals, nextCursor values, and per-account errors. Read-only. Use this for a quick all-inboxes view; use email_search_all_accounts when you need filters or a folder other than INBOX.",
 				inputSchema: {
 					...accountIdsSelector,
 					limit: z
@@ -824,22 +823,18 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_get_message_attachment"],
 			{
 				description:
-					"Get, retrieve, open, or download one attachment from a message as base64. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and contentBase64 containing raw attachment bytes. Do not use to get message text, HTML, or to search for messages.",
+					"Get, retrieve, open, or download one attachment from a message as base64. Requires accountId when needed, exact folder path, message UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and contentBase64 containing raw attachment bytes. Do not use to get message text, HTML, or to search for messages.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
-					uid: z
-						.number()
-						.int()
-						.positive()
-						.describe(
-							"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
-						),
+					uid: messageUidSchema.describe(
+						"Message UID returned by search/get/thread results; not the email Message-ID header.",
+					),
 					attachmentIndex: z
 						.number()
 						.int()
@@ -849,7 +844,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 				outputSchema: {
 					accountId: z.string(),
 					folder: z.string(),
-					uid: z.number().int(),
+					uid: messageUidSchema,
 					attachmentIndex: z.number().int(),
 					filename: z.string().optional(),
 					contentType: z.string(),
@@ -870,25 +865,22 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_get_message"],
 			{
 				description:
-					"Get, retrieve, open, read, or show the full contents of one email message. Requires accountId when needed plus exact folder path and IMAP UID returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Returns headers, text, HTML, flags, and attachment indexes. Do not use for searching or locating unknown messages.",
+					"Get, retrieve, open, read, or show the full contents of one email message. Requires accountId when needed plus exact folder path and message UID returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Returns headers, text, HTML, flags, and attachment indexes. Do not use for searching or locating unknown messages.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
-					uid: z
-						.number()
-						.int()
-						.describe(
-							"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
-						),
+					uid: messageUidSchema.describe(
+						"Message UID returned by search/get/thread results; not the email Message-ID header.",
+					),
 				},
 				outputSchema: {
 					accountId: z.string(),
-					uid: z.number().int(),
+					uid: messageUidSchema,
 					messageId: z.string().optional(),
 					inReplyTo: z.string().optional(),
 					references: z.array(z.string()),
@@ -922,22 +914,18 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_get_message_thread"],
 			{
 				description:
-					"Find, get, lookup, or show message summaries in the same header-based conversation as one known message. Requires accountId when needed, exact folder path, and an IMAP UID returned by search or get. Returns thread message summaries ordered oldest first. Do not use to retrieve full message bodies; use email_get_message for each returned IMAP UID.",
+					"Find, get, lookup, or show message summaries in the same conversation as one known message. Requires accountId when needed, exact folder path, and a message UID returned by search or get. Returns thread message summaries ordered oldest first. Do not use to retrieve full message bodies; use email_get_message for each returned message UID.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
-					uid: z
-						.number()
-						.int()
-						.positive()
-						.describe(
-							"IMAP UID of any message in the thread, returned by search/get results; not the email Message-ID header.",
-						),
+					uid: messageUidSchema.describe(
+						"Message UID of any message in the thread, returned by search/get results; not the email Message-ID header.",
+					),
 					limit: z
 						.number()
 						.int()
@@ -970,17 +958,17 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_update_message_flags"],
 			{
 				description:
-					"Mark, update, set, or clear read/unread and flagged states for one message or a batch in one account and folder. Requires folder and IMAP UID values from email_search_messages, email_search_all_accounts, or email_get_message_thread. Side effect: updates message flags only; does not move, archive, trash, permanently delete, or send messages.",
+					"Mark, update, set, or clear read/unread and flagged states for one message or a batch in one account and folder. Requires folder and message UID values from email_search_messages, email_search_all_accounts, or email_get_message_thread. Side effect: updates message flags only; does not move, archive, trash, permanently delete, or send messages.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					uid: uidSchema.describe(
-						"One IMAP UID or up to 100 IMAP UIDs returned by search/get/thread results; not Message-ID headers.",
+						"One message UID or up to 100 message UIDs returned by search/get/thread results; not Message-ID headers.",
 					),
 					seen: z
 						.boolean()
@@ -1017,23 +1005,21 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_move_messages"],
 			{
 				description:
-					"Move or file one message or a batch from one folder to another folder in the same account. Requires source folder, IMAP UID values, and exact targetFolder from email_list_folders. Side effect: moves messages out of the source folder. Use email_search_messages first if you do not know the IMAP UID; use email_archive_messages for archive and email_move_messages_to_trash for trash.",
+					"Move or file one message or a batch from one folder to another folder in the same account. Requires source folder, message UID values, and exact targetFolder from email_list_folders. Side effect: moves messages out of the source folder. Use email_search_messages first if you do not know the message UID; use email_archive_messages for archive and email_move_messages_to_trash for trash.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					uid: uidSchema.describe(
-						"One IMAP UID or up to 100 IMAP UIDs returned by search/get/thread results; not Message-ID headers.",
+						"One message UID or up to 100 message UIDs returned by search/get/thread results; not Message-ID headers.",
 					),
 					targetFolder: z
 						.string()
-						.describe(
-							"Exact destination IMAP folder path returned by email_list_folders.",
-						),
+						.describe("Exact destination folder path returned by email_list_folders."),
 				},
 				outputSchema: { uid: uidSchema, from: z.string(), to: z.string() },
 				annotations: titled("Move Email", remoteMove),
@@ -1055,17 +1041,17 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_archive_messages"],
 			{
 				description:
-					"Archive one message or a batch in one account without manually finding the archive folder. Requires folder and IMAP UID values from search/get/thread results. Side effect: moves messages to the account's IMAP Archive folder, or provider all-mail folder when that is the advertised archive destination. Use email_search_messages or email_list_all_inbox_messages first if you do not know the IMAP UID. Do not use to trash or permanently delete messages.",
+					"Archive one message or a batch in one account without manually finding the archive folder. Requires folder and message UID values from search/get/thread results. Side effect: moves messages to the account's Archive folder, or provider all-mail folder when that is the advertised archive destination. Use email_search_messages or email_list_all_inbox_messages first if you do not know the message UID. Do not use to trash or permanently delete messages.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					uid: uidSchema.describe(
-						"One IMAP UID or up to 100 IMAP UIDs returned by search/get/thread results; not Message-ID headers.",
+						"One message UID or up to 100 message UIDs returned by search/get/thread results; not Message-ID headers.",
 					),
 				},
 				outputSchema: {
@@ -1086,17 +1072,17 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_move_messages_to_trash"],
 			{
 				description:
-					"Move, trash, or delete-to-trash one message or a batch in one account. Requires folder and IMAP UID values from search/get/thread results. Side effect: moves messages to the account's IMAP Trash folder; this is normal deletion and not permanent deletion. Use email_delete_messages_permanently only when the user explicitly wants permanent deletion.",
+					"Move, trash, or delete-to-trash one message or a batch in one account. Requires folder and message UID values from search/get/thread results. Side effect: moves messages to the account's Trash folder; this is normal deletion and not permanent deletion. Use email_delete_messages_permanently only when the user explicitly wants permanent deletion.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					uid: uidSchema.describe(
-						"One IMAP UID or up to 100 IMAP UIDs returned by search/get/thread results; not Message-ID headers.",
+						"One message UID or up to 100 message UIDs returned by search/get/thread results; not Message-ID headers.",
 					),
 				},
 				outputSchema: {
@@ -1117,17 +1103,17 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_delete_messages_permanently"],
 			{
 				description:
-					"Permanently delete, expunge, or remove one message or a batch from one account and folder. Requires folder and IMAP UID values from search/get/thread results. Dangerous side effect: marks messages deleted and expunges them; use email_move_messages_to_trash for normal deletion.",
+					"Permanently delete, expunge, or remove one message or a batch from one account and folder. Requires folder and message UID values from search/get/thread results. Dangerous side effect: permanently removes messages; use email_move_messages_to_trash for normal deletion.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
 					uid: uidSchema.describe(
-						"One IMAP UID or up to 100 IMAP UIDs returned by search/get/thread results; not Message-ID headers.",
+						"One message UID or up to 100 message UIDs returned by search/get/thread results; not Message-ID headers.",
 					),
 				},
 				outputSchema: { uid: uidSchema, deleted: z.boolean() },
@@ -1143,7 +1129,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_create_message_draft"],
 			{
 				description:
-					"Compose, create, or prepare a new email draft or reply draft without sending it. For a reply, provide replyToMessage with the original folder and IMAP UID; for a new message, provide to, subject, and text or HTML. Side effect: creates a draft in the IMAP Drafts folder and returns the selected From address, draft folder, IMAP UID, and Message-ID. Uses defaultFrom from email_list_accounts unless from selects another configured alias. Do not use to send; use email_send_draft after reviewing or updating the draft.",
+					"Compose, create, or prepare a new email draft or reply draft without sending it. For a reply, provide replyToMessage with the original folder and message UID; for a new message, provide to, subject, and text or HTML. Side effect: creates a draft in the Drafts folder and returns the selected From address, draft folder, message UID, and Message-ID. Uses defaultFrom from email_list_accounts unless from selects another configured alias. Do not use to send; use email_send_draft after reviewing or updating the draft.",
 				inputSchema: {
 					...accountSelector,
 					from: draftFromSchema,
@@ -1176,15 +1162,11 @@ export class MyMCP extends McpAgent<MailEnv> {
 							folder: z
 								.string()
 								.describe(
-									"Exact IMAP folder path returned by email_list_folders that contains the original message.",
+									"Exact folder path returned by email_list_folders that contains the original message.",
 								),
-							uid: z
-								.number()
-								.int()
-								.positive()
-								.describe(
-									"IMAP UID of the original message returned by search/get/thread results; not the Message-ID header.",
-								),
+							uid: messageUidSchema.describe(
+								"Message UID of the original message returned by search/get/thread results; not the Message-ID header.",
+							),
 							replyAll: z
 								.boolean()
 								.default(false)
@@ -1199,7 +1181,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 								),
 						})
 						.describe(
-							"Original message reference used to create a reply draft; requires folder and IMAP UID.",
+							"Original message reference used to create a reply draft; requires folder and message UID.",
 						)
 						.optional(),
 					attachments: z
@@ -1231,7 +1213,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_create_forward_draft"],
 			{
 				description:
-					"Create, compose, or prepare a forward draft from one existing message without sending it. Requires source folder and IMAP UID returned by search/get/thread results plus destination recipients. Side effect: creates a new draft in the IMAP Drafts folder, optionally copying original attachments, and returns From address, draft folder, IMAP UID, and Message-ID. Uses defaultFrom unless from selects another configured alias. Do not use to send; use email_send_draft after draft creation.",
+					"Create, compose, or prepare a forward draft from one existing message without sending it. Requires source folder and message UID returned by search/get/thread results plus destination recipients. Side effect: creates a new draft in the Drafts folder, optionally copying original attachments, and returns From address, draft folder, message UID, and Message-ID. Uses defaultFrom unless from selects another configured alias. Do not use to send; use email_send_draft after draft creation.",
 				inputSchema: {
 					...accountSelector,
 					from: draftFromSchema,
@@ -1239,15 +1221,11 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact folder path returned by email_list_folders; defaults to INBOX.",
 						),
-					uid: z
-						.number()
-						.int()
-						.positive()
-						.describe(
-							"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
-						),
+					uid: messageUidSchema.describe(
+						"Message UID returned by search/get/thread results; not the email Message-ID header.",
+					),
 					to: recipientSchema.describe("Recipient or recipients for the forward draft."),
 					cc: optionalRecipientSchema
 						.optional()
@@ -1290,18 +1268,16 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_update_message_draft"],
 			{
 				description:
-					"Edit, update, or replace an existing IMAP draft without sending it. Requires draft folder and draft IMAP UID returned by email_create_message_draft, email_create_forward_draft, email_update_message_draft, or search results for drafts. Side effect: replaces the draft and returns its From address, Message-ID, new draft folder, and IMAP UID. Omitted from preserves the existing sender; set from to change it to an address from email_list_accounts. Do not use for non-draft messages or to send; use email_send_draft to send.",
+					"Edit, update, or replace an existing draft without sending it. Requires draft folder and draft message UID returned by email_create_message_draft, email_create_forward_draft, email_update_message_draft, or search results for drafts. Side effect: updates or replaces the draft and returns its From address, Message-ID, draft folder, and message UID. Omitted from preserves the existing sender; set from to change it to an address from email_list_accounts. Do not use for non-draft messages or to send; use email_send_draft to send.",
 				inputSchema: {
 					...accountSelector,
 					from: draftFromSchema,
 					folder: z
 						.string()
-						.describe("Exact IMAP Drafts folder path containing the draft."),
-					uid: z
-						.number()
-						.int()
-						.positive()
-						.describe("IMAP UID of the existing draft; not the Message-ID header."),
+						.describe("Exact Drafts folder path containing the draft."),
+					uid: messageUidSchema.describe(
+						"Message UID of the existing draft; not the Message-ID header.",
+					),
 					to: recipientSchema
 						.optional()
 						.describe("Optional replacement To recipients for the draft."),
@@ -1338,7 +1314,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 				},
 				outputSchema: {
 					...draftLocationOutput,
-					replaced: z.object({ folder: z.string(), uid: z.number().int() }),
+					replaced: z.object({ folder: z.string(), uid: messageUidSchema }),
 				},
 				annotations: titled("Edit Email Draft", remoteUpdate),
 			},
@@ -1350,31 +1326,27 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_send_draft"],
 			{
 				description:
-					"Send an existing draft email using SMTP with its saved From address as the SMTP sender; the address must still be configured on the account. Returns the From address, accepted/rejected recipients, message ID when available, and sent-copy/draft-cleanup status. Changing defaultFrom does not change existing drafts; use email_update_message_draft with from first when needed. Requires draft folder and draft IMAP UID returned by email_create_message_draft, email_create_forward_draft, or email_update_message_draft. Side effects: sends the message, appends a copy to the IMAP Sent folder when possible, and deletes the draft after SMTP accepts it. Do not use to compose or edit a draft.",
+					"Send an existing draft email using SMTP or Microsoft Graph API with its saved From address; the address must still be configured on the account. Returns the From address, accepted/rejected recipients, message ID when available, and sent-copy/draft-cleanup status. Changing defaultFrom does not change existing drafts; use email_update_message_draft with from first when needed. Requires draft folder and draft message UID returned by email_create_message_draft, email_create_forward_draft, or email_update_message_draft. Side effects: sends the message, saves a copy to Sent, and removes the draft. Do not use to compose or edit a draft.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
-						.describe("Exact IMAP Drafts folder path returned by a draft tool."),
-					uid: z
-						.number()
-						.int()
-						.positive()
-						.describe(
-							"Draft IMAP UID returned by a draft tool; not the Message-ID header.",
-						),
+						.describe("Exact Drafts folder path returned by a draft tool."),
+					uid: messageUidSchema.describe(
+						"Draft message UID returned by a draft tool; not the Message-ID header.",
+					),
 				},
 				outputSchema: {
 					messageId: z.string().optional(),
-					from: z.string().describe("From address used for SMTP sending."),
+					from: z.string().describe("From address used for sending."),
 					accepted: z.array(z.string()),
 					rejected: z.array(z.string()),
 					accountId: z.string(),
 					folder: z.string(),
-					uid: z.number().int(),
+					uid: messageUidSchema,
 					sentSaved: z.boolean(),
 					sentFolder: z.string().optional(),
-					sentUid: z.number().int().optional(),
+					sentUid: messageUidSchema.optional(),
 					sentError: z.string().optional(),
 					draftDeleted: z.boolean(),
 				},
